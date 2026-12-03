@@ -43,7 +43,9 @@ final class MailjetApiTransport extends AbstractApiTransport implements TokenTra
         'X-Mailjet-Debug', 'User-Agent', 'X-Mailer', 'X-MJ-WorkflowID',
     ];
 
-    /** @var callable|null */
+    /**
+     * @var callable|null
+     */
     private $manipulatePayload;
 
     public function __construct(
@@ -145,7 +147,8 @@ final class MailjetApiTransport extends AbstractApiTransport implements TokenTra
      */
     public function preparePayloadFromMetadata(array $metadata, MauticMessage $email, Envelope $envelope): array
     {
-        $message  = [];
+        $message     = [];
+        $attachments = $this->prepareAttachments($email);
         foreach ($metadata as $leadEmail => $leadData) {
             $leadEmail = $this->cleanEmail($leadEmail);
             $to        = [
@@ -156,17 +159,20 @@ final class MailjetApiTransport extends AbstractApiTransport implements TokenTra
             ];
             $leadData['leadEmail'] = $leadEmail;
 
-            $attachments   = $this->prepareAttachments($email);
             $newTokens     = $this->prepareTokenFromLeadMetadata($email, $leadData);
             $emailData     = [
                 'From'             => $this->formatAddress($this->getEmailFrom($email, $envelope)),
                 'To'               => $to,
                 'Subject'          => $email->getSubject(),
-                'Attachments'      => $attachments,
+                'Attachments'      => $attachments['Attachments'],
                 'TextPart'         => $email->getTextBody(),
                 'HTMLPart'         => $email->getHtmlBody(),
                 'TemplateLanguage' => true,
             ];
+
+            if ([] !== $attachments['InlinedAttachments']) {
+                $emailData['InlinedAttachments'] = $attachments['InlinedAttachments'];
+            }
 
             if ([] !== $newTokens) {
                 $emailData['Variables'] = $newTokens;
@@ -221,6 +227,9 @@ final class MailjetApiTransport extends AbstractApiTransport implements TokenTra
             'TemplateLanguage' => true,
         ];
 
+        // Drops empty lists so the payload stays unchanged for messages without attachments.
+        $message += array_filter($this->prepareAttachments($email));
+
         if ($headers = $this->prepareHeaders($email)) {
             $message['Headers'] = $headers;
         }
@@ -236,23 +245,42 @@ final class MailjetApiTransport extends AbstractApiTransport implements TokenTra
     }
 
     /**
-     * @return array<int, array<string, string|null>>
+     * Splits parts into regular and inline attachments. Mailjet resolves "cid:<ContentID>" in HTMLPart
+     * only for entries in InlinedAttachments.
+     *
+     * @return array{Attachments: array<int, array<string, string|null>>, InlinedAttachments: array<int, array<string, string|null>>}
      */
     private function prepareAttachments(MauticMessage $message): array
     {
-        $attachments = [];
+        $attachments = $inlinedAttachments = [];
+        $html        = $message->getHtmlBody();
+        // Complete CID values referenced in the HTML, e.g. src="cid:x", src=cid:x or url(cid:x).
+        preg_match_all('/cid:([^\s"\'<>)]+)/i', is_string($html) ? $html : '', $matches);
+        $cidReferences = $matches[1];
         foreach ($message->getAttachments() as $attachment) {
             $headers  = $attachment->getPreparedHeaders();
             $filename = $headers->getHeaderParameter('Content-Disposition', 'filename');
 
-            $attachments[] = [
+            $item = [
                 'ContentType'   => $attachment->getMediaType().'/'.$attachment->getMediaSubtype(),
                 'Filename'      => $filename,
                 'Base64Content' => $attachment->bodyToString(),
             ];
+
+            if ('inline' === $attachment->getDisposition()) {
+                // Mautic references embedded images as "cid:<filename>". Rendering the MIME body assigns a generated
+                // Content-ID to the part without rewriting getHtmlBody(), so use the Content-ID only if the HTML references it.
+                $useContentId         = $attachment->hasContentId() && in_array($attachment->getContentId(), $cidReferences, true);
+                $item['ContentID']    = $useContentId ? $attachment->getContentId() : $filename;
+                $inlinedAttachments[] = $item;
+
+                continue;
+            }
+
+            $attachments[] = $item;
         }
 
-        return $attachments;
+        return ['Attachments' => $attachments, 'InlinedAttachments' => $inlinedAttachments];
     }
 
     /**
